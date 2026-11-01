@@ -15,6 +15,8 @@
  *   POST /api/comparables/historial/borrar  → borra una o varias búsquedas guardadas
  *   POST /api/comparables/historial/completar → completa o corrige avisos guardados, sin repetir la búsqueda ni gastar tokens:
  *                                         modo "pagina" (vuelve a leer el link), "texto" (texto pegado) o "manual" (carga a mano)
+ *   POST /api/comparables/historial/avisos/agregar → suma a mano un aviso a una búsqueda guardada (cada dato queda con origen "manual")
+ *   POST /api/comparables/historial/avisos/borrar  → elimina avisos de una búsqueda guardada y recalcula las estadísticas
  *   GET  /api/comparables/para-tasacion → avisos de la búsqueda guardada de una propiedad, en el esquema de Tasaciones, con su fecha
  *
  * Cada aviso trae, además de precio y superficies: dormitorios, baños, estacionamiento, antigüedad, condición, orientación,
@@ -109,7 +111,7 @@ Respondé SOLO con un objeto JSON válido, sin texto antes ni después y sin blo
 {"avisos":[{"titulo":string,"ubicacion":string|null,"ubicacion_origen":"direccion"|"mapa"|"titulo_o_url"|"ninguna","direccion":string|null,"barrio":string|null,"localidad":string|null,"tipo":string|null,"precio":number|null,"moneda":"USD"|"ARS"|null,"m2_totales":number|null,"m2_cubiertos":number|null,"m2_semicubiertos":number|null,"m2_descubiertos":number|null,"m2_balcon":number|null,"m2_terreno":number|null,"ambientes":number|null,"antiguedad":string|null,"caracteristicas":string[],"fuente":string,"link":string}],"hay_mas":boolean,"notas":string}
 En "notas" contá en una frase la cobertura y cualquier limitación (pocos avisos, zona con poca oferta, datos incompletos).`;
 
-function armarPrompt(p, previos) {
+function armarPrompt(p, previos, excluidos) {
   const lineas = [
     "Buscá comparables en VENTA para esta propiedad:",
     `- Zona / barrio: ${p.zona}`,
@@ -123,6 +125,16 @@ function armarPrompt(p, previos) {
       "",
       "Ya tenés estos avisos. NO los repitas: buscá otros distintos.",
       ...previos.slice(0, MAX_AVISOS_TOTAL).map(a =>
+        `- ${String(a.titulo || "").replace(/\s+/g, " ").slice(0, 80)} | ${a.link || "sin link"}`
+      )
+    );
+  }
+  // Avisos que el tasador eliminó de la búsqueda guardada porque no suman al análisis: tampoco hay que traerlos de nuevo
+  if (Array.isArray(excluidos) && excluidos.length) {
+    lineas.push(
+      "",
+      "El tasador descartó estos avisos. NO los incluyas ni busques otros iguales:",
+      ...excluidos.slice(0, 40).map(a =>
         `- ${String(a.titulo || "").replace(/\s+/g, " ").slice(0, 80)} | ${a.link || "sin link"}`
       )
     );
@@ -400,7 +412,7 @@ function limpiarSalidaModelo(lista) {
     r && typeof r === "object"
       ? { ...r, verificacion: undefined, lat: undefined, lng: undefined, ubic_precision: undefined, ubic_origen: undefined, flags: undefined,
         dormitorios: undefined, banos: undefined, estacionamiento: undefined, condicion: undefined, orientacion: undefined, disposicion: undefined, expensas: undefined,
-        origen_campos: undefined, originales: undefined, editado_a_mano: undefined, confirmado_a_mano: undefined, faltantes: undefined, faltantes_opc: undefined, completitud: undefined }
+        origen_campos: undefined, originales: undefined, editado_a_mano: undefined, confirmado_a_mano: undefined, agregado_a_mano: undefined, faltantes: undefined, faltantes_opc: undefined, completitud: undefined }
       : r
   );
 }
@@ -479,6 +491,7 @@ function normalizarAvisos(lista, urlsVistas) {
       ...(originalesOk ? { originales: originalesOk } : {}),
       ...(raw.editado_a_mano ? { editado_a_mano: true } : {}),
       ...(raw.confirmado_a_mano ? { confirmado_a_mano: true } : {}),
+      ...(raw.agregado_a_mano ? { agregado_a_mano: true } : {}),
       fuente: String(raw.fuente || "").slice(0, 60),
       ubicacion_origen: ORIGENES_UBICACION.includes(raw.ubicacion_origen) ? raw.ubicacion_origen : null,
       link,
@@ -519,6 +532,17 @@ function quitarDuplicados(avisos, previos = []) {
     vistas.add(k);
     return true;
   });
+}
+
+// Lista de avisos eliminados que manda la pantalla al ampliar: solo lo necesario para reconocerlos (título, link, dirección y precio)
+function limpiarExcluidos(lista) {
+  return (Array.isArray(lista) ? lista : []).slice(0, 200).filter(a => a && typeof a === "object").map(a => ({
+    titulo: aTexto(a.titulo, 120),
+    link: limpiarLink(a.link),
+    direccion: aTexto(a.direccion),
+    precio: aNumero(a.precio),
+    moneda: a.moneda === "USD" || a.moneda === "ARS" ? a.moneda : null,
+  }));
 }
 
 const normalizarAvisosCantidad = lista => (Array.isArray(lista) ? lista.length : 0);
@@ -1712,6 +1736,62 @@ function aplicarCambiosManuales(a, cambios, { confirmar } = {}) {
   return { aviso: renormalizar(crudo, a.id), cambios: cambiados };
 }
 
+// Aviso que el tasador suma a mano a una búsqueda guardada (por ejemplo, uno que conoce o que sacó de otra fuente).
+// Todo lo que trae lo escribió él: cada dato queda con origen "manual" y el aviso con la marca agregado_a_mano.
+// No se completa nada por deducción. Como lo carga el propio tasador, cuenta como confirmado: entra en las estadísticas.
+// Devuelve { aviso } | { errores } (datos inválidos) | { duplicado } (ya está en la búsqueda).
+function armarAvisoManual({ titulo, link, fuente, campos }, existentes) {
+  if (campos != null && (typeof campos !== "object" || Array.isArray(campos))) {
+    return { errores: [{ campo: null, motivo: "los datos del aviso tienen que ser un objeto" }] };
+  }
+  const errores = [];
+  const nuevos = {};
+  for (const [campo, v] of Object.entries(campos || {})) {
+    const r = convertirCampo(campo, v);
+    if (r.error) errores.push({ campo, motivo: r.error });
+    else if (r.valor != null) nuevos[campo] = r.valor;
+  }
+  if (nuevos.precio == null) errores.push({ campo: "precio", motivo: "el precio es obligatorio: sin precio el aviso no suma al análisis" });
+  else if (!nuevos.moneda) errores.push({ campo: "moneda", motivo: "indicá la moneda del precio (USD o ARS)" });
+
+  let linkOk = null;
+  if (typeof link === "string" && link.trim()) {
+    linkOk = limpiarLink(link);
+    if (!linkOk) errores.push({ campo: "link", motivo: "tiene que ser una dirección web que empiece con http:// o https://" });
+  }
+  const tituloTxt = aTexto(titulo, 200);
+  if (!tituloTxt && !nuevos.direccion && !nuevos.barrio && !nuevos.localidad && !linkOk) {
+    errores.push({ campo: "titulo", motivo: "poné un título, una dirección o un barrio para poder reconocer el aviso" });
+  }
+  if (errores.length) return { errores };
+
+  if (linkOk) {
+    const k = claveLink(linkOk);
+    const pos = existentes.findIndex(a => a.link && claveLink(a.link) === k);
+    if (pos >= 0) return { duplicado: `Ese link ya está en la búsqueda (aviso ${pos + 1}).` };
+  }
+
+  const ubicacion = [nuevos.direccion, nuevos.barrio, nuevos.localidad].filter(Boolean).join(", ");
+  const crudo = {
+    ...nuevos,
+    titulo: tituloTxt || [nuevos.tipo, nuevos.direccion || nuevos.barrio || nuevos.localidad].filter(Boolean).join(" · ") || "Aviso cargado a mano",
+    ubicacion,
+    link: linkOk,
+    fuente: aTexto(fuente, 60) || (linkOk ? fuenteDeLink(linkOk) : "") || "Carga a mano",
+    origen_campos: Object.fromEntries(Object.keys(nuevos).map(c => [c, "manual"])),
+    editado_a_mano: true,
+    confirmado_a_mano: true,
+    agregado_a_mano: true,
+  };
+  const [aviso] = normalizarAvisos([crudo], null);
+  // Mismo inmueble ya cargado (misma dirección y mismo precio)
+  if (aviso.direccion && quitarDuplicados([aviso], existentes).length === 0) {
+    return { duplicado: "Ya hay un aviso con la misma dirección y el mismo precio." };
+  }
+  aviso.id = "man" + require("crypto").randomBytes(5).toString("hex"); // único, aunque no tenga link
+  return { aviso };
+}
+
 // Texto pegado (copiado de la publicación): solo se toma lo que el texto dice con su rótulo. Lo cargado a mano no se pisa.
 function aplicarFichaTexto(a, texto) {
   const f = leerFichaDeTexto(texto);
@@ -1803,7 +1883,8 @@ function avisoATasacion(a) {
   const avisos = [];
   if (a.atipico) avisos.push("su precio por m² está muy fuera de lo habitual en la zona");
   if (a.base_m2 === "homologada_parcial") avisos.push("solo publica la superficie cubierta");
-  if (a.editado_a_mano) avisos.push("tiene datos cargados a mano");
+  if (a.agregado_a_mano) avisos.push("lo sumó el tasador a mano a la búsqueda: no viene de una publicación leída por la app");
+  else if (a.editado_a_mano) avisos.push("tiene datos cargados a mano");
   return {
     id: `web_${a.id}`,
     aviso_id: a.id,
@@ -1840,6 +1921,7 @@ function avisoATasacion(a) {
     verificado: a.verificacion?.estado === "verificado",
     confirmado_a_mano: !!a.confirmado_a_mano,
     editado_a_mano: !!a.editado_a_mano,
+    agregado_a_mano: !!a.agregado_a_mano,
     origen_campos: a.origen_campos || {},
     originales: a.originales || {},
     faltantes: a.faltantes || [],
@@ -1935,8 +2017,8 @@ module.exports = function crearModuloComparables({ SB_URL, SB_KEY, sbQuery, anth
     return res.json();
   }
 
-  async function buscarConClaude(params, previos) {
-    let messages = [{ role: "user", content: armarPrompt(params, previos) }];
+  async function buscarConClaude(params, previos, excluidos) {
+    let messages = [{ role: "user", content: armarPrompt(params, previos, excluidos) }];
     let modelo = MODELO;
     const pedir = () => anthropic.messages.create({
       model: modelo,
@@ -2006,7 +2088,7 @@ module.exports = function crearModuloComparables({ SB_URL, SB_KEY, sbQuery, anth
   router.post("/buscar", async (req, res) => {
     const inicio = Date.now();
     try {
-      const { tenant_id, zona, tipo, m2, ambientes, notas, ampliar, previos, forzar } = req.body || {};
+      const { tenant_id, zona, tipo, m2, ambientes, notas, ampliar, previos, forzar, excluir } = req.body || {};
       if (!tenant_id || !UUID_RE.test(tenant_id)) return res.status(400).json({ error: "Falta tenant_id" });
       if (!zona || !String(zona).trim()) return res.status(400).json({ error: "Indicá la zona o el barrio" });
       if (!process.env.ANTHROPIC_API_KEY) return res.status(500).json({ error: "Falta ANTHROPIC_API_KEY en el backend" });
@@ -2024,6 +2106,9 @@ module.exports = function crearModuloComparables({ SB_URL, SB_KEY, sbQuery, anth
       if (ampliar && previosN.length >= MAX_AVISOS_TOTAL) {
         return res.status(400).json({ error: `Ya tenés ${MAX_AVISOS_TOTAL} avisos, que es el máximo por búsqueda.` });
       }
+      // Avisos que el tasador eliminó de la búsqueda guardada: no cuentan para el máximo, pero no tienen que volver a aparecer
+      const excluidosN = ampliar ? limpiarExcluidos(excluir) : [];
+      const yaConocidos = [...previosN, ...excluidosN];
 
       // Misma búsqueda hecha hace poco: se devuelve lo guardado, sin gastar tokens
       const claveC = claveCache(tenant_id, params);
@@ -2046,7 +2131,7 @@ module.exports = function crearModuloComparables({ SB_URL, SB_KEY, sbQuery, anth
         return res.status(429).json({ error: `Llegaste al límite de ${MAX_POR_DIA_Y_TENANT} búsquedas por día. Probá mañana.` });
       }
 
-      const { texto, textos, stop_reason, urlsVistas, resultadosWeb, busquedasWeb, uso } = await buscarConClaude(params, previosN);
+      const { texto, textos, stop_reason, urlsVistas, resultadosWeb, busquedasWeb, uso } = await buscarConClaude(params, previosN, excluidosN);
 
       // Lectura tolerante de lo que contestó el modelo. Si no se puede leer, la búsqueda sigue con lo que el servidor
       // encuentre por su cuenta en los resultados (listados y páginas de avisos), que no depende del modelo.
@@ -2069,7 +2154,7 @@ module.exports = function crearModuloComparables({ SB_URL, SB_KEY, sbQuery, anth
       }
 
       const idsPrevios = new Set(previosN.map(a => a.id));
-      const clavesPrevias = new Set(previosN.map(a => a.link && claveLink(a.link)).filter(Boolean));
+      const clavesPrevias = new Set(yaConocidos.map(a => a.link && claveLink(a.link)).filter(Boolean));
       const descartar = (a, estado, motivo) => ({ ...a, verificacion: { estado, motivo } });
 
       // 1) Un aviso solo vale si trae un link que la búsqueda web devolvió de verdad. Los links que armó el modelo
@@ -2083,7 +2168,7 @@ module.exports = function crearModuloComparables({ SB_URL, SB_KEY, sbQuery, anth
         if (clavesPrevias.has(k)) continue;
         delModelo.push(a);
       }
-      const delModeloCap = quitarDuplicados(delModelo, previosN)
+      const delModeloCap = quitarDuplicados(delModelo, yaConocidos)
         .slice(0, Math.min(MAX_AVISOS_POR_BUSQUEDA, MAX_AVISOS_TOTAL - previosN.length));
 
       // 2) Avisos que el servidor encuentra por su cuenta en los resultados (individuales o enlazados desde listados)
@@ -2105,7 +2190,7 @@ module.exports = function crearModuloComparables({ SB_URL, SB_KEY, sbQuery, anth
         const conVerif = candidatos.map((a, k) => aplicarVerificacion(a, vers[k]));
         // Con los datos de la página puede haber duplicados nuevos (mismo precio y dirección): se prefieren los verificados
         const ordenados = [...conVerif.filter(a => a.verificacion.estado === "verificado"), ...conVerif.filter(a => a.verificacion.estado !== "verificado")];
-        const sinDup = quitarDuplicados(ordenados, previosN);
+        const sinDup = quitarDuplicados(ordenados, yaConocidos);
         // Quedan como "sin verificar" solo los avisos cuyo link existe pero el portal no dejó leer (bloqueo, error, tiempo).
         // Si la página se leyó y no coincide, es un listado o no existe, el aviso se descarta.
         const QUEDAN = new Set(["inaccesible", "no_legible", "no_verificado"]);
@@ -2389,10 +2474,23 @@ module.exports = function crearModuloComparables({ SB_URL, SB_KEY, sbQuery, anth
     return fila && Array.isArray(fila.data?.resultado?.avisos) ? fila : null;
   }
 
-  // Guarda los avisos y recalcula las estadísticas (cuentan los que el tasador confirmó o completó)
-  async function guardarAvisos(tenant_id, fila, avisos) {
+  // Guarda los avisos y recalcula las estadísticas (cuentan los que el tasador confirmó o completó).
+  // También refresca los contadores que muestra la pantalla (sin link, verificados y sin verificar) y admite `extra`
+  // (por ejemplo la lista de avisos eliminados).
+  async function guardarAvisos(tenant_id, fila, avisos, extra = {}) {
     const estadisticas = calcularEstadisticas(avisos);
-    const data = { ...fila.data, resultado: { ...fila.data.resultado, avisos, estadisticas } };
+    const previo = fila.data.resultado;
+    const verificados = avisos.filter(a => a.verificacion?.estado === "verificado").length;
+    const sinVerificar = avisos.filter(a => a.verificacion && a.verificacion.estado !== "verificado").length;
+    const resultado = {
+      ...previo,
+      ...extra,
+      avisos,
+      estadisticas,
+      sin_link: avisos.filter(a => !a.link).length,
+      ...(previo.verificacion ? { verificacion: { ...previo.verificacion, verificados, sin_verificar: sinVerificar } } : {}),
+    };
+    const data = { ...fila.data, resultado };
     await sbPatch("comparables_busquedas", `id=eq.${encodeURIComponent(String(fila.id))}&tenant_id=eq.${tenant_id}`, { data });
     return estadisticas;
   }
@@ -2470,6 +2568,70 @@ module.exports = function crearModuloComparables({ SB_URL, SB_KEY, sbQuery, anth
     }
   });
 
+  // Suma a mano un aviso a una búsqueda guardada. No gasta tokens ni lee páginas.
+  // Cuerpo: { tenant_id, busqueda_id, titulo?, link?, fuente?, campos: { precio, moneda, tipo, m2_cubiertos, ... } }
+  router.post("/historial/avisos/agregar", async (req, res) => {
+    try {
+      const { tenant_id, busqueda_id, titulo, link, fuente, campos } = req.body || {};
+      if (!tenant_id || !UUID_RE.test(tenant_id)) return res.status(400).json({ error: "Falta tenant_id" });
+      if (!idSimple(busqueda_id)) return res.status(400).json({ error: "Falta la búsqueda guardada" });
+      const fila = await leerBusqueda(tenant_id, busqueda_id);
+      if (!fila) return res.status(404).json({ error: "No se encontró la búsqueda guardada" });
+      const avisos = fila.data.resultado.avisos;
+      if (avisos.length >= MAX_AVISOS_TOTAL) {
+        return res.status(400).json({ error: `La búsqueda ya tiene ${MAX_AVISOS_TOTAL} avisos, que es el máximo. Eliminá alguno para poder sumar otro.` });
+      }
+      const r = armarAvisoManual({ titulo, link, fuente, campos }, avisos);
+      if (r.errores) return res.status(400).json({ error: "Hay datos inválidos", errores: r.errores });
+      if (r.duplicado) return res.status(409).json({ error: r.duplicado });
+      avisos.push(r.aviso);
+      const estadisticas = await guardarAvisos(tenant_id, fila, avisos);
+      res.json({ aviso: r.aviso, estadisticas, total: avisos.length });
+    } catch (err) {
+      console.error("[comparables] avisos/agregar:", err);
+      res.status(500).json({ error: "No se pudo agregar el aviso", detalle: err.message });
+    }
+  });
+
+  // Elimina avisos de una búsqueda guardada (los que el tasador considera que no suman al análisis) y recalcula las estadísticas.
+  // Los que venían de la búsqueda web se anotan en `eliminados` para que "Ampliar búsqueda" no los vuelva a traer.
+  router.post("/historial/avisos/borrar", async (req, res) => {
+    try {
+      const { tenant_id, busqueda_id, aviso_ids } = req.body || {};
+      if (!tenant_id || !UUID_RE.test(tenant_id)) return res.status(400).json({ error: "Falta tenant_id" });
+      if (!idSimple(busqueda_id)) return res.status(400).json({ error: "Falta la búsqueda guardada" });
+      const ids = [...new Set((Array.isArray(aviso_ids) ? aviso_ids : []).filter(idSimple).map(String))];
+      if (!ids.length || ids.length > MAX_AVISOS_TOTAL) {
+        return res.status(400).json({ error: `Mandá entre 1 y ${MAX_AVISOS_TOTAL} avisos para eliminar` });
+      }
+      const fila = await leerBusqueda(tenant_id, busqueda_id);
+      if (!fila) return res.status(404).json({ error: "No se encontró la búsqueda guardada" });
+      const avisos = fila.data.resultado.avisos;
+      const sacar = new Set(ids);
+      const quitados = avisos.filter(a => sacar.has(a.id));
+      if (!quitados.length) return res.status(404).json({ error: "No se encontraron esos avisos en la búsqueda" });
+      const quedan = avisos.filter(a => !sacar.has(a.id));
+
+      const claveEx = a => (a.link && claveLink(a.link)) || `${sinTildes(a.titulo)}|${a.precio || ""}`;
+      const previos = limpiarExcluidos(fila.data.resultado.eliminados);
+      const vistos = new Set(previos.map(claveEx));
+      const nuevosEx = limpiarExcluidos(quitados.filter(a => !a.agregado_a_mano)).filter(a => !vistos.has(claveEx(a)));
+      const eliminados = [...previos, ...nuevosEx].slice(-200);
+
+      const extra = { eliminados };
+      if (fila.data.resultado.geo && typeof fila.data.resultado.geo === "object") {
+        const geo = { ...fila.data.resultado.geo };
+        quitados.forEach(a => { delete geo[a.id]; });
+        extra.geo = geo;
+      }
+      const estadisticas = await guardarAvisos(tenant_id, fila, quedan, extra);
+      res.json({ eliminados: quitados.map(a => a.id), quedan: quedan.length, estadisticas, lista_eliminados: eliminados });
+    } catch (err) {
+      console.error("[comparables] avisos/borrar:", err);
+      res.status(500).json({ error: "No se pudieron eliminar los avisos", detalle: err.message });
+    }
+  });
+
   // Para el módulo de Tasaciones: los avisos de la búsqueda guardada de una propiedad, ya en el esquema de Tasaciones.
   // Sin busqueda_id devuelve la más reciente de esa propiedad; siempre incluye la fecha y la lista de búsquedas disponibles.
   router.get("/para-tasacion", async (req, res) => {
@@ -2529,4 +2691,5 @@ module.exports._internals = {
   confirmarCampos, extraerLinksDeAvisos, candidatosDeResultados, tipoDeTitulo, leerPaginaUnaVez,
   decodificar, leerFicha, leerFichaDeTexto, pareceDireccion, limpiarLocalidad, limpiarTituloPagina, completitudDe, datosDelAviso,
   convertirCampo, aplicarCambiosManuales, aplicarFichaTexto, aplicarReLectura, diferencias, motivosNoElegible, tipoATipologia, avisoATasacion,
+  armarAvisoManual, limpiarExcluidos,
 };
