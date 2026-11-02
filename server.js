@@ -33,6 +33,7 @@ const Anthropic     = require("@anthropic-ai/sdk");
 const crearModuloLeads = require("./emp-leads.js");
 const crearModuloWhatsapp = require("./emp-whatsapp.js");
 const crearModuloComparables = require("./comparables.js");
+const { crearModuloAnalisisTasacion } = require("./analisisTasacion.js");
 const { notificar } = require("./notificaciones.js");
 
 const app  = express();
@@ -143,6 +144,10 @@ app.use("/api/whatsapp", whatsappRouter);
 // guarda las búsquedas en comparables_busquedas.
 const { router: comparablesRouter } = crearModuloComparables({ SB_URL, SB_KEY, sbQuery, anthropic });
 app.use("/api/comparables", comparablesRouter);
+
+// ── Análisis explicado de tasaciones (etapa H) ──────────────
+// Corre el chequeador (sin IA) y le pide al modelo que redacte el texto. POST /api/analisis-tasacion/generar
+app.use("/api/analisis-tasacion", crearModuloAnalisisTasacion({ SB_URL, SB_KEY, sbQuery, anthropic }));
 
 // ── Índice ICL — ARquilerAPI (RapidAPI) ──────────────────────
 //
