@@ -6,6 +6,9 @@
  *   const { crearModuloAnalisisTasacion } = require('./analisisTasacion');
  *   app.use('/api/analisis-tasacion', crearModuloAnalisisTasacion({ SB_URL, SB_KEY, sbQuery, anthropic }));
  *
+ * Dos modos (campo `entrada.proposito`): `propietario` (por defecto, texto para el propietario, nueve secciones) e `interno`
+ * (posicionamiento de precio para el martillero: neutral, publicación contra publicación, escenarios por segmento sin promediar).
+ *
  * El código revisa, el modelo explica: el chequeador corre acá de nuevo (no se confía en el semáforo que manda el
  * navegador) y el modelo solo recibe su resultado, sin búsquedas web. Sin dependencias nuevas.
  *
@@ -28,12 +31,18 @@ const LIMITE_POR_HORA = Number(process.env.ANALISIS_LIMITE_HORA || 20);
 // Solo se factura lo que se usa. Se puede cambiar con la variable ANALISIS_MAX_TOKENS en Render.
 const MAX_TOKENS = Number(process.env.ANALISIS_MAX_TOKENS || 8000);
 
+// Los modelos 5.x piensan por defecto y ese pensamiento cuenta para max_tokens aunque no se muestre (era la causa del texto vacío).
+// Para redactar a partir de un JSON ya calculado no hace falta: Sonnet 5.5 rechaza `disabled` (400) y se apaga con `between_tools`;
+// Haiku 5.5 acepta `disabled`. Si en Render se cargan otros modelos en ANALISIS_MODEL_*, poner ANALISIS_PENSAMIENTO=default para no mandar el parámetro.
+const PENSAMIENTO = process.env.ANALISIS_PENSAMIENTO === 'default' ? {} : { sonnet: { type: 'between_tools' }, haiku: { type: 'disabled' } };
+
 const SECCIONES = ['resumen', 'que_se_comparo', 'como_leer_los_numeros', 'que_muestra_el_mercado', 'donde_queda', 'a_favor_y_en_contra', 'confiabilidad', 'precio_de_publicacion', 'proximos_pasos'];
 
 const INSTRUCCIONES = `Sos el redactor de análisis de mercado de una inmobiliaria argentina. Recibís el resultado de una revisión automática de una tasación comparativa (semáforo, banderas, escenarios, rango, comparables) y escribís el texto que leerá el PROPIETARIO dentro del informe.
 
 # Qué recibís y qué no
 - Recibís un JSON con los hechos. Todas las cuentas ya están hechas: no recalcules, no estimes, no cites valores de mercado de memoria ni contexto macroeconómico, de obras o de zona que no esté en el JSON.
+- Si el JSON trae \`precio_actual_publicacion\`, es el precio con el que hoy está publicado el inmueble (no un valor tasado por un agente): compará publicación contra publicación y no pidas fundamentos de ese número.
 - Los avisos son precios de oferta. El descuento de oferta a cierre es un criterio de la inmobiliaria: se dice «se aplica un descuento del X%», nunca «el mercado descuenta X%».
 - La causa de una diferencia de precios (ubicación, estado, destino) es siempre una hipótesis a confirmar, nunca un hecho.
 
@@ -62,6 +71,40 @@ Respondé SOLO con un objeto JSON, sin texto antes ni después ni bloques de có
 - proximos_pasos (array de 2 a 4 strings: acciones concretas y verificables)
 Largo total de referencia: 500 a 700 palabras.`;
 
+
+// ── Modo interno: posicionamiento de precio para el martillero (Fase 17) ──
+const SECCIONES_INTERNO = ['donde_estamos', 'contra_los_avisos', 'por_tramo_de_superficie', 'escenarios_por_segmento', 'sensibilidad_superficie', 'que_falta_saber_para_decidir_el_segmento', 'datos_a_verificar'];
+const LISTAS_INTERNO = ['escenarios_por_segmento', 'que_falta_saber_para_decidir_el_segmento', 'datos_a_verificar'];
+
+const INSTRUCCIONES_INTERNO = `Sos un analista que asiste a un martillero. Recibís el resultado de un chequeo automático (JSON). Redactá, en español impersonal y claro, un análisis para USO INTERNO: el martillero quiere ver los precios de la zona y dónde está parado el precio actual de publicación. No tenés interés en que el precio actual salga alto ni bajo, y este texto no es para el propietario.
+
+# Reglas
+1. Usá solo números del JSON. No recalcules ni redondees de forma que cambie la lectura. Para el mercado usá \`posicionamiento.mercado_calculado\` (mínimo, máximo, antigüedad media y superficies ya calculados). No confundas el rango central (p25 a p75) con el total de avisos.
+2. Compará publicación contra publicación. El valor de cierre del informe se expresa como \`publicacion_equivalente\` en cada escenario.
+3. Mostrá los escenarios por segmento (\`grupos\` y \`escenarios\`) uno al lado del otro. No los promedies y no elijas uno, salvo que \`posicionamiento.segmento_elegido_por_el_tasador\` lo indique (en ese caso, decí que lo eligió el tasador).
+4. Dato, interpretación y recomendación van separados. La causa de que haya dos grupos (ubicación, frente, estado, destino) es una hipótesis: la app no la conoce. Si hay \`contexto_del_tasador\`, citalo tal cual; no lo amplíes.
+5. No afirmes que el precio actual es correcto, alto o bajo. Decí dónde queda en cada escenario y de qué depende la conclusión. Si la muestra no permite confirmar ni refutar el precio, decilo.
+6. No digas «lo opuesto a lo habitual» ni nada sobre cómo suelen comportarse los precios si no sale de los datos. No cites valores de mercado, contexto macroeconómico ni de zona que no estén en el JSON.
+7. Los avisos son precios de oferta. El descuento de oferta a cierre es un criterio de la inmobiliaria («se aplica un descuento del X%»).
+8. Rentabilidad y cierres solo si vienen en el JSON (no nulos), con sus advertencias: renta bruta; alquileres pedidos, no de contrato; pocos cierres no son una mediana. Si no hay, no los menciones ni los inventes.
+9. Los tramos de superficie con 1 o 2 avisos se aclaran como «pocos avisos», no como una mediana.
+10. Los comparables excluidos por el tasador (\`comparables_excluidos_por_el_tasador\`) se mencionan con su motivo; si todavía pesan en el informe, decilo.
+11. Los errores de carga, links rotos y datos dudosos van al final, en \`datos_a_verificar\`. Cifras con su unidad (USD 548.000; USD 1.130/m²; 13,5%).
+
+# Salida
+Respondé SOLO con un objeto JSON, sin texto antes ni después ni bloques de código, con estas claves:
+- donde_estamos (string, 3 a 5 líneas: precio actual, dónde queda contra los avisos y contra el resultado del informe, y si la muestra lo confirma o no)
+- contra_los_avisos (string: USD/m² y precio total del precio actual contra los avisos: ranking, mediana, mínimo y máximo)
+- por_tramo_de_superficie (string: por tramo, con la cantidad de avisos de cada uno)
+- escenarios_por_segmento (array de {"escenario": string, "valor_de_cierre": string, "publicacion_equivalente": string, "diferencia_con_precio_actual": string})
+- sensibilidad_superficie (string: qué cambia al contar por m² cubierto en vez de homologado)
+- rentabilidad (string, solo si el JSON trae rentabilidad)
+- cierres (string, solo si el JSON trae cierres)
+- que_falta_saber_para_decidir_el_segmento (array de strings: preguntas concretas sobre ubicación, frente, estado y destino)
+- datos_a_verificar (array de strings)
+- revision_tasador (string, opcional: la observación más importante de la revisión automática)
+Largo total de referencia: 450 a 650 palabras.`;
+
 const aHash = (o) => crypto.createHash('sha256').update(JSON.stringify(o)).digest('hex').slice(0, 16);
 
 // Extrae el objeto JSON del texto del modelo (tolera comentarios o ``` alrededor)
@@ -73,9 +116,14 @@ function leerJson(texto) {
   try { return JSON.parse(t.slice(ini, fin + 1)); } catch { return null; }
 }
 
-function validarSecciones(o) {
+function validarSecciones(o, interno = false) {
   if (!o || typeof o !== 'object') return 'la respuesta no es un objeto';
-  for (const k of SECCIONES) if (o[k] == null || o[k] === '') return `falta «${k}»`;
+  const lista = interno ? SECCIONES_INTERNO : SECCIONES;
+  for (const k of lista) if (o[k] == null || o[k] === '') return `falta «${k}»`;
+  if (interno) {
+    for (const k of LISTAS_INTERNO) if (!Array.isArray(o[k])) return `«${k}» debe ser una lista`;
+    return null;
+  }
   if (!Array.isArray(o.a_favor_y_en_contra)) return '«a_favor_y_en_contra» debe ser una lista';
   if (!Array.isArray(o.proximos_pasos)) return '«proximos_pasos» debe ser una lista';
   return null;
@@ -146,6 +194,7 @@ function crearModuloAnalisisTasacion({ anthropic, SB_URL, SB_KEY, sbQuery, regis
       if (!entrada || !Array.isArray(entrada.comparables) || !entrada.resultado) return res.status(400).json({ error: 'Faltan los datos de la tasación' });
 
       const clave = MODELOS[req.body?.modelo] ? req.body.modelo : MODELO_POR_DEFECTO;
+      const interno = entrada.proposito === 'interno';
       const chequeo = chequearTasacion(entrada);
       const datos = { ...chequeo };
       delete datos.umbrales_usados;
@@ -153,14 +202,24 @@ function crearModuloAnalisisTasacion({ anthropic, SB_URL, SB_KEY, sbQuery, regis
       datos.inmueble = entrada.sujeto;
       datos.mercado = entrada.mercado;
 
-      const msg = await anthropic.messages.create({
+      const pedido = {
         model: MODELOS[clave], max_tokens: MAX_TOKENS,
-        system: INSTRUCCIONES,
+        system: interno ? INSTRUCCIONES_INTERNO : INSTRUCCIONES,
         messages: [{ role: 'user', content: 'Datos de la revisión (JSON):\n' + JSON.stringify(datos) }],
-      });
+      };
+      let msg;
+      try {
+        msg = await anthropic.messages.create(PENSAMIENTO[clave] ? { ...pedido, thinking: PENSAMIENTO[clave] } : pedido);
+      } catch (e) {
+        // Si el modelo configurado en Render no acepta ese parámetro de pensamiento, se reintenta sin él (una sola vez)
+        if (PENSAMIENTO[clave] && e?.status === 400 && /thinking/i.test(String(e?.message || ''))) {
+          console.warn('[analisis-tasacion] el modelo rechazó el parámetro thinking; se reintenta sin él:', String(e.message).slice(0, 200));
+          msg = await anthropic.messages.create(pedido);
+        } else throw e;
+      }
       const texto = (msg.content || []).filter((b) => b.type === 'text').map((b) => b.text).join('\n');
       const secciones = leerJson(texto);
-      const falla = validarSecciones(secciones);
+      const falla = validarSecciones(secciones, interno);
       const uso = { input_tokens: msg.usage?.input_tokens || 0, output_tokens: msg.usage?.output_tokens || 0 };
       if (registrarConsumo) { try { registrarConsumo({ tenantId, modelo: MODELOS[clave], ...uso, origen: 'analisis-tasacion' }); } catch { /* no frena */ } }
       if (falla && msg.stop_reason === 'max_tokens') {
@@ -172,10 +231,11 @@ function crearModuloAnalisisTasacion({ anthropic, SB_URL, SB_KEY, sbQuery, regis
         return res.status(502).json({ error: 'No pude interpretar la respuesta del modelo. Probá de nuevo.', detalle: falla });
       }
       const limpias = {};
-      for (const k of SECCIONES) limpias[k] = secciones[k];
+      const clavesSalida = interno ? [...SECCIONES_INTERNO, 'rentabilidad', 'cierres', 'revision_tasador'] : SECCIONES;
+      for (const k of clavesSalida) if (secciones[k] != null && secciones[k] !== '') limpias[k] = secciones[k];
       const ajenas = cifrasAjenas(limpias, chequeo, entrada);
       res.json({
-        secciones: limpias, modelo: MODELOS[clave], uso, semaforo: chequeo.semaforo, hash_servidor: aHash(entrada),
+        secciones: limpias, modo: interno ? 'interno' : 'propietario', modelo: MODELOS[clave], uso, semaforo: chequeo.semaforo, hash_servidor: aHash(entrada),
         advertencias: ajenas.length ? [`cifras que no salen de los datos: ${ajenas.join(', ')}`] : [],
       });
     } catch (e) {
@@ -187,4 +247,4 @@ function crearModuloAnalisisTasacion({ anthropic, SB_URL, SB_KEY, sbQuery, regis
   return router;
 }
 
-module.exports = { crearModuloAnalisisTasacion, INSTRUCCIONES, leerJson, validarSecciones, cifrasAjenas, SECCIONES };
+module.exports = { crearModuloAnalisisTasacion, INSTRUCCIONES, INSTRUCCIONES_INTERNO, SECCIONES_INTERNO, leerJson, validarSecciones, cifrasAjenas, SECCIONES };

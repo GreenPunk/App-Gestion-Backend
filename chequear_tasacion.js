@@ -16,6 +16,11 @@
  * Uso en consola:   node chequear_tasacion.js tasacion.json
  * Uso como módulo:  const { chequearTasacion } = require('./chequear_tasacion');
  *
+ * Entradas opcionales (versión 2, modo interno): `proposito` ('interno' | 'propietario'), `precio_actual_publicacion`,
+ * `contexto_tasador` ({ubicacion, frente, estado, destino, notas}), `segmento_elegido`, `excluido_por_tasador` en un comparable,
+ * `alquileres`, `cierres`, `tipo_cambio` y `tasa_referencia_pct` (los carga el martillero; el código no inventa ninguno).
+ * Sin esas entradas el resultado es el mismo de la versión 1.
+ *
  * Los umbrales son criterios de trabajo, no normas: se pueden cambiar pasando `umbrales` en la entrada.
  * Formato de entrada: ver assets/caso-travi-escobar.json.
  */
@@ -42,6 +47,15 @@ const UMBRALES = {
   valor_agente_dif_alta: 0.3,
   conciliacion_tolerancia: 0.03,
   correlacion_min: 0.6,
+  precio_actual_dif_media: 0.15, // precio actual de publicación contra el precio de publicación que sugiere el cálculo
+  precio_actual_dif_alta: 0.5,
+  sensibilidad_tolerancia: 0.05, // un aviso «cambia de grupo» por m² cubierto si queda a menos de 5% del rango del otro grupo
+  min_alquileres: 3,
+  min_cierres: 3,
+  min_pares_descuento: 3,        // cierres con precio publicado inicial para hablar de descuento observado
+  descuento_observado_dif: 0.04, // el descuento observado difiere del supuesto en 4 puntos o más
+  tamano_banda_desde: 0.5,       // escenario «avisos de tamaño parecido»: de 0,5 a 1,5 veces la superficie del inmueble
+  tamano_banda_hasta: 1.5,
 };
 
 // ── utilidades ──────────────────────────────────────────────
@@ -75,6 +89,13 @@ function correlacion(xs, ys) {
     syy += (ys[i] - my) ** 2;
   }
   return sxx && syy ? sxy / Math.sqrt(sxx * syy) : null;
+}
+
+function resumenEstadistico(valores) {
+  const o = valores.filter((x) => x != null && Number.isFinite(x)).sort((a, b) => a - b);
+  if (!o.length) return null;
+  const r = (x) => (x == null ? null : Math.round(x));
+  return { n: o.length, min: r(o[0]), p25: r(percentil(o, 0.25)), mediana: r(percentil(o, 0.5)), p75: r(percentil(o, 0.75)), max: r(o[o.length - 1]) };
 }
 
 // Un link sirve si es una dirección web entera y bien formada (no se abre la página: eso lo hace la app)
@@ -122,14 +143,22 @@ function chequearTasacion(entrada, umbralesExtra) {
     sup: num(c.supComp),
     ant: num(c.antiguedad),
     precioN: num(c.precio),
+    excl: !!c.excluido_por_tasador,
   }));
-  const conDato = lista.filter((c) => c.aj > 0);
+  const todosConDato = lista.filter((c) => c.aj > 0);          // incluye lo que el tasador excluyó (el informe puede seguir contándolo)
+  const conDato = todosConDato.filter((c) => !c.excl);          // lo que sí vale como evidencia
+  const excluidos = lista.filter((c) => c.excl);
+  const proposito = entrada.proposito === 'interno' ? 'interno' : 'propietario';
+  const ctxIn = entrada.contexto_tasador || {};
+  const contexto = {};
+  ['ubicacion', 'frente', 'estado', 'destino', 'notas'].forEach((k) => { if (ctxIn[k] && String(ctxIn[k]).trim()) contexto[k] = String(ctxIn[k]).trim(); });
+  const precioActual = num(entrada.precio_actual_publicacion != null ? entrada.precio_actual_publicacion : res.precio_actual_publicacion);
   const banderas = [];
   const bandera = (codigo, severidad, audiencia, titulo, hechos, que_hacer) =>
     banderas.push({ codigo, severidad, audiencia, titulo, hechos, que_hacer });
 
   // Peso: si ninguno trae peso, se reparte parejo
-  if (conDato.length && suma(conDato.map((c) => c.w)) === 0) conDato.forEach((c) => { c.w = 1 / conDato.length; });
+  if (todosConDato.length && suma(todosConDato.map((c) => c.w)) === 0) todosConDato.forEach((c) => { c.w = 1 / todosConDato.length; });
   const Wtot = suma(conDato.map((c) => c.w)) || 1;
 
   // 0. cantidad de comparables
@@ -145,7 +174,7 @@ function chequearTasacion(entrada, umbralesExtra) {
 
   // 1. valor del agente
   const va = num(res.valor_agente);
-  if (va != null && valor) {
+  if (va != null && valor && precioActual == null) {
     const razon = va / valor;
     if (razon < 0.01 || razon > 100) {
       const x1000 = va * 1000;
@@ -183,7 +212,7 @@ function chequearTasacion(entrada, umbralesExtra) {
   // 3. atípicos que igual pesan en el cálculo
   const atipicos = conDato.filter((c) => c.atipico);
   const sinAtip = conDato.filter((c) => !c.atipico);
-  const base = promedioPonderado(conDato, supComp);
+  const base = promedioPonderado(todosConDato, supComp);
   const sinAtipEsc = sinAtip.length && atipicos.length ? promedioPonderado(sinAtip, supComp) : null;
   for (const a of atipicos) {
     const impacto = sinAtipEsc && valor ? sinAtipEsc.valor / valor - 1 : null;
@@ -197,6 +226,19 @@ function chequearTasacion(entrada, umbralesExtra) {
       : a.w / Wtot >= U.peso_riesgo ? 'media' : 'baja';
     bandera('ATIPICO_EN_EL_CALCULO', sev, 'tasador', `Un comparable atípico influye en el resultado: ${a.nombre}`, hechos,
       'Revisar el aviso (¿galpón, terreno, error de carga?). Si no es comparable, sacarlo del cálculo; si lo es, explicar por qué vale tan poco.');
+  }
+
+  // 3b. comparables que el tasador excluyó pero que el resultado del informe todavía cuenta
+  const sinExclEsc = excluidos.length && conDato.length ? promedioPonderado(conDato, supComp) : null;
+  const Wall = suma(todosConDato.map((c) => c.w)) || 1;
+  for (const e of excluidos.filter((x) => x.aj > 0 && x.w > 0)) {
+    const impacto = sinExclEsc && valor ? sinExclEsc.valor / valor - 1 : null;
+    const sev = e.w / Wall >= U.peso_riesgo && impacto != null && Math.abs(impacto) >= U.impacto_atipico_alta ? 'alta' : e.w / Wall >= U.peso_riesgo ? 'media' : 'baja';
+    bandera('EXCLUIDO_AUN_EN_EL_CALCULO', sev, 'tasador', `«${e.nombre}» se consideró no comparable, pero el resultado del informe lo sigue contando`,
+      [`${e.nombre}: ${fmtUsd(e.precioN)}, ${fmtN(e.sup)} m² comp., ${fmtN(num(e.usd_m2))} USD/m² publicado; pesa ${fmtN(e.w / Wall * 100)}% en el resultado.`,
+        e.motivo_exclusion ? `Motivo de la exclusión: ${e.motivo_exclusion}.` : 'El tasador lo marcó como no comparable.',
+        impacto != null ? `Sin ese aviso el valor sería ${fmtUsd(sinExclEsc.valor)} (${fmtPct(impacto)} contra el calculado).` : null].filter(Boolean),
+      'Sacarlo de la selección de comparables y recalcular el informe.');
   }
 
   // 4. grupos de avisos y hueco donde cae el resultado
@@ -415,6 +457,211 @@ function chequearTasacion(entrada, umbralesExtra) {
   }
   if (rango && centroValor) rango.ancho_relativo = Number(((rango.alto - rango.bajo) / centroValor).toFixed(2));
 
+  // ── escenarios adicionales ────────────────────────────────
+  if (sinExclEsc) escenarios.push({ nombre: 'Sin los comparables que el tasador excluyó', usd_m2: Math.round(sinExclEsc.usd_m2), valor: Math.round(sinExclEsc.valor), cantidad: sinExclEsc.n });
+  const banda = supComp ? conDato.filter((c) => c.sup > 0 && c.sup >= supComp * U.tamano_banda_desde && c.sup <= supComp * U.tamano_banda_hasta) : [];
+  if (banda.length >= 2) {
+    const pb = promedioPonderado(banda, supComp);
+    escenarios.push({ nombre: `Solo avisos de tamaño parecido (de ${fmtN(U.tamano_banda_desde, 1)} a ${fmtN(U.tamano_banda_hasta, 1)} veces la superficie del inmueble)`, usd_m2: Math.round(pb.usd_m2), valor: Math.round(pb.valor), cantidad: pb.n, comparables: banda.map((c) => c.nombre) });
+  }
+  // precio de publicación equivalente de cada escenario (valor de cierre ÷ (1 − descuento)) y distancia con el precio actual
+  const fDesc = desc < 1 ? 1 - desc : 1;
+  for (const e of escenarios) {
+    if (e.valor) {
+      e.publicacion_equivalente = Math.round(e.valor / fDesc);
+      if (precioActual) e.precio_actual_vs_publicacion_equivalente_pct = Number(((precioActual / e.publicacion_equivalente - 1) * 100).toFixed(1));
+    }
+  }
+
+  // ── posicionamiento del precio actual de publicación (publicación contra publicación) ──
+  let posicionamiento = null;
+  const basePos = conDato.filter((c) => !c.atipico && num(c.usd_m2) > 0);
+  if (precioActual && supComp) {
+    const usdM2Actual = precioActual / supComp;
+    const cub = num(s.supCubierta);
+    const usdPub = basePos.map((c) => num(c.usd_m2));
+    const precios = basePos.map((c) => c.precioN).filter((x) => x > 0);
+    const rank = (valores, v) => ({ n: valores.length, avisos_mas_baratos: valores.filter((x) => x < v).length, avisos_mas_caros: valores.filter((x) => x > v).length });
+    const rU = rank(usdPub, usdM2Actual);
+    const rP = rank(precios, precioActual);
+    const medU = percentil([...usdPub].sort((a, b) => a - b), 0.5);
+    const medP = percentil([...precios].sort((a, b) => a - b), 0.5);
+    // tramos de superficie, relativos al inmueble
+    const defTramos = [
+      { nombre: 'mucho más chicos (menos de la mitad)', d: 0, h: 0.5 },
+      { nombre: 'más chicos (de 0,5 a 0,8 veces)', d: 0.5, h: 0.8 },
+      { nombre: 'de tamaño parecido (de 0,8 a 1,25 veces)', d: 0.8, h: 1.25 },
+      { nombre: 'más grandes (más de 1,25 veces)', d: 1.25, h: Infinity },
+    ];
+    const tramos = defTramos.map((t) => {
+      const g = basePos.filter((c) => c.sup > 0 && c.sup / supComp >= t.d && c.sup / supComp < t.h);
+      const v = g.map((c) => num(c.usd_m2));
+      const med = v.length ? percentil([...v].sort((a, b) => a - b), 0.5) : null;
+      return {
+        tramo: t.nombre,
+        sup_desde: Math.round(supComp * t.d), sup_hasta: t.h === Infinity ? null : Math.round(supComp * t.h),
+        cantidad: g.length, comparables: g.map((c) => c.nombre),
+        usd_m2_publicado_min: v.length ? Math.round(Math.min(...v)) : null, usd_m2_publicado_mediana: med != null ? Math.round(med) : null, usd_m2_publicado_max: v.length ? Math.round(Math.max(...v)) : null,
+        precio_actual_vs_mediana_pct: med != null ? Number(((usdM2Actual / med - 1) * 100).toFixed(1)) : null,
+        nota: g.length === 0 ? 'sin avisos en este tramo' : g.length === 1 ? 'un solo aviso: no es una mediana' : null,
+      };
+    });
+    // sensibilidad: el mismo cuadro por m² cubierto (sin ponderar descubierto ni semicubierto)
+    let sensibilidad = null;
+    if (cub) {
+      const filas = basePos.filter((c) => num(c.supCubierta) > 0 && c.precioN > 0).map((c) => ({
+        nombre: c.nombre, usd_m2_homologado_publicado: Math.round(num(c.usd_m2)), usd_m2_cubierto_publicado: Math.round(c.precioN / num(c.supCubierta)),
+        sup_cubierta: num(c.supCubierta), sup_descubierta: num(c.supDescubierta) || 0,
+      }));
+      const vC = filas.map((f) => f.usd_m2_cubierto_publicado);
+      sensibilidad = {
+        criterio: 'precio publicado ÷ superficie cubierta, sin ponderar semicubierta, descubierta ni balcón',
+        precio_actual_usd_m2_cubierto: Math.round(precioActual / cub),
+        mediana_usd_m2_cubierto: vC.length ? Math.round(percentil([...vC].sort((a, b) => a - b), 0.5)) : null,
+        avisos: filas, cambian_de_grupo: [],
+      };
+      if (grupos) {
+        const altoC = filas.filter((f) => grupos.alto.comparables.includes(f.nombre)).map((f) => f.usd_m2_cubierto_publicado);
+        if (altoC.length) {
+          const piso = Math.min(...altoC) * (1 - U.sensibilidad_tolerancia);
+          sensibilidad.cambian_de_grupo = filas.filter((f) => grupos.bajo.comparables.includes(f.nombre) && f.usd_m2_cubierto_publicado >= piso).map((f) => f.nombre);
+          sensibilidad.nota = sensibilidad.cambian_de_grupo.length
+            ? `Con este criterio, ${sensibilidad.cambian_de_grupo.join(', ')} pasa(n) a valer lo mismo por m² cubierto que el grupo de avisos más caros: la frontera entre grupos depende de cómo se cuenta la superficie descubierta.`
+            : 'Los grupos se mantienen con este criterio.';
+        }
+      }
+    }
+    // resumen del mercado calculado por el código (para que el modelo no lo recalcule ni lo mezcle con el rango central)
+    const sups = basePos.map((c) => c.sup).filter((x) => x > 0);
+    const ants = basePos.map((c) => c.ant).filter((x) => x != null);
+    const mercadoCalc = {
+      avisos_usados: basePos.length,
+      usd_m2_publicado: resumenEstadistico(usdPub), precio_publicado: resumenEstadistico(precios),
+      sup: sups.length ? { min: Math.round(Math.min(...sups)), media: Math.round(suma(sups) / sups.length), max: Math.round(Math.max(...sups)) } : null,
+      antiguedad_media: ants.length ? Number((suma(ants) / ants.length).toFixed(1)) : null,
+      nota: 'Sin atípicos ni comparables excluidos por el tasador. Son precios de oferta, sin descuento.',
+    };
+    const pubCalculo = num(res.precio_publicacion) || (valor ? valor / fDesc : null);
+    posicionamiento = {
+      precio_actual_publicacion: precioActual,
+      usd_m2_homologado: Math.round(usdM2Actual),
+      usd_m2_cubierto: cub ? Math.round(precioActual / cub) : null,
+      superficie_homologada: Math.round(supComp),
+      contra_los_avisos_usd_m2: { ...rU, mediana: medU != null ? Math.round(medU) : null, dif_vs_mediana_pct: medU ? Number(((usdM2Actual / medU - 1) * 100).toFixed(1)) : null, percentil: rU.n ? Math.round(rU.avisos_mas_baratos / rU.n * 100) : null },
+      contra_los_avisos_precio_total: { ...rP, mediana: medP != null ? Math.round(medP) : null, dif_vs_mediana_pct: medP ? Number(((precioActual / medP - 1) * 100).toFixed(1)) : null },
+      contra_el_calculo: pubCalculo ? { precio_publicacion_sugerido: Math.round(pubCalculo), usd_m2_sugerido: Math.round(pubCalculo / supComp), dif_pct: Number(((precioActual / pubCalculo - 1) * 100).toFixed(1)) } : null,
+      por_tramo_de_superficie: tramos,
+      sensibilidad_cubierto: sensibilidad,
+      mercado_calculado: mercadoCalc,
+      segmento_elegido_por_el_tasador: entrada.segmento_elegido || null,
+      lectura: 'Comparación de publicación contra publicación. No dice si el precio actual es correcto: depende del segmento al que pertenezca el inmueble (ubicación, frente, estado, destino).',
+    };
+    if (pubCalculo) {
+      const dif = precioActual / pubCalculo - 1;
+      if (Math.abs(dif) >= U.precio_actual_dif_media) {
+        bandera('PRECIO_ACTUAL_VS_CALCULO', Math.abs(dif) >= U.precio_actual_dif_alta ? 'alta' : 'media', 'tasador',
+          `El precio actual de publicación está ${dif < 0 ? 'por debajo' : 'por encima'} del precio que sugiere el cálculo`,
+          [`Precio actual de publicación ${fmtUsd(precioActual)} (${fmtN(usdM2Actual)} USD/m²); el cálculo sugiere publicar en ${fmtUsd(pubCalculo)} (${fmtN(pubCalculo / supComp)} USD/m²): ${fmtPct(dif)}.`,
+            'Se comparan publicaciones contra publicaciones (el valor de cierre se pasó a precio de publicación con el mismo descuento).',
+            grupos ? 'La diferencia coincide con que el mercado se parte en dos grupos de avisos: ver los escenarios por segmento.' : null].filter(Boolean),
+          'Una diferencia de este tamaño suele venir del segmento (ubicación, frente, estado, destino) y no de un error. Definir el segmento antes de decidir si el precio actual es alto o bajo.');
+      }
+    }
+  }
+
+  // ── rentabilidad (alquileres que carga el martillero) ──────
+  let rentabilidad = null;
+  if (Array.isArray(entrada.alquileres) && entrada.alquileres.length) {
+    const tc = num(entrada.tipo_cambio);
+    const ok = [], fuera = [];
+    for (const a of entrada.alquileres) {
+      const nombre = a.nombre || a.direccion || 'aviso sin nombre';
+      const sup = num(a.supComp) || num(a.sup) || num(a.supCubierta);
+      let mensual = num(a.alquiler_mensual);
+      const mon = String(a.moneda || 'USD').toUpperCase();
+      if (a.excluido_por_tasador) { fuera.push({ nombre, motivo: a.motivo_exclusion || 'excluido por el tasador' }); continue; }
+      if (!mensual || !sup) { fuera.push({ nombre, motivo: 'falta el alquiler mensual o la superficie' }); continue; }
+      if (mon !== 'USD' && mon !== 'U$S') {
+        if (tc) mensual = mensual / tc;
+        else { fuera.push({ nombre, motivo: 'está en pesos y no se cargó un tipo de cambio' }); continue; }
+      }
+      ok.push({ nombre, sup, mensual, usd_m2_mes: mensual / sup, link: a.link || null });
+    }
+    const st = resumenEstadistico(ok.map((x) => x.usd_m2_mes * 100).map((x) => x)); // en centavos para no perder decimales
+    const dec = (v) => (v == null ? null : Number((v / 100).toFixed(2)));
+    const usdM2Mes = st ? { n: st.n, min: dec(st.min), p25: dec(st.p25), mediana: dec(st.mediana), p75: dec(st.p75), max: dec(st.max) } : null;
+    if (usdM2Mes && supComp) {
+      const renta = (m) => Math.round(m * supComp);
+      const rentaMes = { bajo: renta(usdM2Mes.p25), medio: renta(usdM2Mes.mediana), alto: renta(usdM2Mes.p75) };
+      const rentaAnual = rentaMes.medio * 12;
+      const contra = [];
+      const pct = (precio) => (precio ? Number((rentaAnual / precio * 100).toFixed(2)) : null);
+      if (precioActual) contra.push({ contra: 'precio actual de publicación', precio: precioActual, rentabilidad_bruta_pct: pct(precioActual) });
+      if (valor) contra.push({ contra: 'valor de cierre del informe', precio: valor, rentabilidad_bruta_pct: pct(valor) });
+      for (const e of escenarios.filter((x) => /grupo|tamaño parecido|excluy|atípicos/.test(x.nombre) && x.valor)) contra.push({ contra: e.nombre.charAt(0).toLowerCase() + e.nombre.slice(1) + ' (valor de cierre)', precio: e.valor, rentabilidad_bruta_pct: pct(e.valor) });
+      const tasaRef = num(entrada.tasa_referencia_pct);
+      rentabilidad = {
+        alquileres_usados: ok.length, excluidos: fuera, usd_m2_mes: usdM2Mes,
+        renta_mensual_estimada: rentaMes, renta_anual_estimada: rentaAnual,
+        rentabilidad_bruta_segun_precio: contra,
+        valor_por_renta: tasaRef ? { tasa_de_referencia_pct: tasaRef, origen_de_la_tasa: 'la cargó el martillero', valor: Math.round(rentaAnual / (tasaRef / 100)), rango: { bajo: Math.round(rentaMes.bajo * 12 / (tasaRef / 100)), alto: Math.round(rentaMes.alto * 12 / (tasaRef / 100)) } } : null,
+        suficiente: ok.length >= U.min_alquileres,
+        advertencia: 'Rentabilidad bruta: renta anual ÷ precio, sin expensas, impuestos, vacancia ni gastos de comercialización. Son alquileres pedidos, no de contrato. No hay tasa de referencia en la app: si no la carga el martillero, solo se muestra la rentabilidad que implica cada precio.',
+      };
+      if (ok.length < U.min_alquileres) bandera('ALQUILERES_POCOS', 'baja', 'tasador', 'Hay muy pocos alquileres para hablar de rentabilidad', [`Solo ${ok.length} alquiler(es) utilizable(s); lo cómodo es 3 o más.`], 'Cargar más alquileres de locales parecidos en la zona, o tomar la rentabilidad solo como orden de magnitud.');
+    }
+  }
+
+  // ── valores de cierre reales (los carga el martillero) ─────
+  let cierres = null;
+  if (Array.isArray(entrada.cierres) && entrada.cierres.length) {
+    const tc = num(entrada.tipo_cambio);
+    const ok = [], fuera = [];
+    for (const c of entrada.cierres) {
+      const nombre = c.nombre || c.direccion || 'cierre sin nombre';
+      const sup = num(c.supComp) || num(c.sup) || num(c.supCubierta);
+      let pc = num(c.precio_cierre), pi = num(c.precio_publicado_inicial);
+      const mon = String(c.moneda || 'USD').toUpperCase();
+      if (c.excluido_por_tasador) { fuera.push({ nombre, motivo: c.motivo_exclusion || 'excluido por el tasador' }); continue; }
+      if (!pc || !sup) { fuera.push({ nombre, motivo: 'falta el precio de cierre o la superficie' }); continue; }
+      if (mon !== 'USD' && mon !== 'U$S') {
+        if (tc) { pc = pc / tc; if (pi) pi = pi / tc; } else { fuera.push({ nombre, motivo: 'está en pesos y no se cargó un tipo de cambio' }); continue; }
+      }
+      ok.push({ nombre, sup, pc, pi, fecha: c.fecha || null, usd_m2: pc / sup, descuento: pi ? 1 - pc / pi : null });
+    }
+    if (ok.length) {
+      const stC = resumenEstadistico(ok.map((x) => x.usd_m2));
+      const pares = ok.filter((x) => x.descuento != null);
+      const descObs = pares.length >= U.min_pares_descuento ? percentil(pares.map((x) => x.descuento).sort((a, b) => a - b), 0.5) : null;
+      cierres = {
+        cantidad: ok.length, excluidos: fuera, usd_m2_cierre: stC,
+        avisos: ok.map((x) => ({ nombre: x.nombre, sup: x.sup, precio_cierre: Math.round(x.pc), usd_m2: Math.round(x.usd_m2), fecha: x.fecha, descuento_pct: x.descuento != null ? Number((x.descuento * 100).toFixed(1)) : null })),
+        pares_con_precio_publicado: pares.length,
+        descuento_observado_pct: descObs != null ? Number((descObs * 100).toFixed(1)) : null,
+        descuento_supuesto_pct: Number((desc * 100).toFixed(1)),
+        resultado_vs_mediana_de_cierre_pct: r != null && stC.mediana ? Number(((r / stC.mediana - 1) * 100).toFixed(1)) : null,
+        precio_actual_a_cierre: precioActual && supComp ? {
+          con_descuento_supuesto: Math.round(precioActual * (1 - desc)), usd_m2_con_descuento_supuesto: Math.round(precioActual * (1 - desc) / supComp),
+          con_descuento_observado: descObs != null ? Math.round(precioActual * (1 - descObs)) : null, usd_m2_con_descuento_observado: descObs != null ? Math.round(precioActual * (1 - descObs) / supComp) : null,
+          mediana_usd_m2_de_cierre: stC.mediana,
+        } : null,
+        suficiente: ok.length >= U.min_cierres,
+        advertencia: ok.length < U.min_cierres ? 'Pocos cierres: son un dato de referencia, no una mediana.' : null,
+      };
+      if (descObs != null && Math.abs(descObs - desc) >= U.descuento_observado_dif) {
+        bandera('DESCUENTO_OBSERVADO_DISTINTO', 'media', 'tasador', 'El descuento de oferta a cierre observado no coincide con el que usa el cálculo',
+          [`Con ${pares.length} cierres que tienen precio publicado, la mediana del descuento fue ${fmtN(descObs * 100, 1)}%; el cálculo aplica ${fmtN(desc * 100, 1)}%.`],
+          'Revisar el descuento de mercado de la tasación: con el observado, los valores de cierre y de publicación cambian.');
+      }
+      if (ok.length >= U.min_cierres && stC.mediana && r != null && Math.abs(r / stC.mediana - 1) >= U.posicion_mercado_media) {
+        const d2 = r / stC.mediana - 1;
+        bandera('CIERRES_VS_RESULTADO', 'media', 'tasador', `El resultado queda ${d2 < 0 ? 'por debajo' : 'por encima'} de los valores de cierre reales`,
+          [`Mediana de cierre: ${fmtN(stC.mediana)} USD/m² (${ok.length} cierres); resultado: ${fmtN(r)} USD/m² (${fmtPct(d2, 1)}).`],
+          'Los cierres reales pesan más que los precios de oferta: revisar el resultado contra ellos.');
+      }
+    }
+  }
+
   // ── semáforo ──────────────────────────────────────────────
   banderas.sort((a, b) => ORDEN[b.severidad] - ORDEN[a.severidad]);
   const delTasador = banderas.filter((b) => b.audiencia === 'tasador');
@@ -426,16 +673,19 @@ function chequearTasacion(entrada, umbralesExtra) {
   const preguntas = [];
   const hay = (c) => banderas.some((b) => b.codigo === c);
   if (hay('VALOR_AGENTE_MAGNITUD')) preguntas.push(`¿Cuál es el valor sugerido por el agente? Figura ${fmtUsd(va)}.`);
-  if (hay('RESULTADO_EN_EL_HUECO') && grupos) preguntas.push(`¿El inmueble se parece más a los avisos de ${fmtN(grupos.alto.usd_m2_desde)}–${fmtN(grupos.alto.usd_m2_hasta)} USD/m² o a los de ${fmtN(grupos.bajo.usd_m2_desde)}–${fmtN(grupos.bajo.usd_m2_hasta)}? ¿Qué los diferencia (ubicación, frente, estado, destino)?`);
+  const ctxTxt = Object.keys(contexto).length ? Object.entries(contexto).map(([k, v]) => `${k}: ${v}`).join('; ') : null;
+  if (hay('RESULTADO_EN_EL_HUECO') && grupos && ctxTxt) preguntas.push(`Con el contexto cargado (${ctxTxt}), ¿el inmueble corresponde al grupo de ${fmtN(grupos.alto.usd_m2_desde)}–${fmtN(grupos.alto.usd_m2_hasta)} USD/m² o al de ${fmtN(grupos.bajo.usd_m2_desde)}–${fmtN(grupos.bajo.usd_m2_hasta)}?`);
+  else if (hay('RESULTADO_EN_EL_HUECO') && grupos) preguntas.push(`¿El inmueble se parece más a los avisos de ${fmtN(grupos.alto.usd_m2_desde)}–${fmtN(grupos.alto.usd_m2_hasta)} USD/m² o a los de ${fmtN(grupos.bajo.usd_m2_desde)}–${fmtN(grupos.bajo.usd_m2_hasta)}? ¿Qué los diferencia (ubicación, frente, estado, destino)?`);
   for (const a of atipicos) preguntas.push(`¿Qué es «${a.nombre}»? Sale a ${fmtN(num(a.usd_m2))} USD/m²: ¿es comparable o hay un error de carga?`);
   for (const { c } of linksMalos) preguntas.push(`¿Cuál es el link correcto de «${c.nombre}»?`);
   if (hay('ANTIGUEDAD_DISTINTA')) preguntas.push('¿Los factores de calificación ya descuentan la antigüedad del inmueble?');
 
   const similitudPond = conDato.length ? suma(conDato.map((c) => (num(c.similitud_pct) || 0) * c.w)) / Wtot : null;
   return {
+    modo: proposito,
     semaforo,
     confianza,
-    formato_recomendado: formato,
+    formato_recomendado: proposito === 'interno' ? 'posicionamiento' : formato,
     resumen: {
       inmueble: `${s.tipologia || ''} ${fmtN(supComp, 0)} m² comparables`.trim(),
       valor_cierre: valor, precio_publicacion: pub, usd_m2_resultado: r != null ? Math.round(r) : null,
@@ -447,9 +697,14 @@ function chequearTasacion(entrada, umbralesExtra) {
       antiguedad_media_comparables: antComps != null ? Number(antComps.toFixed(1)) : null,
       similitud_media_ponderada_pct: similitudPond != null ? Math.round(similitudPond) : null,
     },
+    contexto_del_tasador: Object.keys(contexto).length ? contexto : null,
+    comparables_excluidos_por_el_tasador: excluidos.map((c) => ({ nombre: c.nombre, motivo: c.motivo_exclusion || null, peso_en_el_informe_pct: Math.round(c.w / Wall * 100) })),
     banderas,
     grupos,
+    posicionamiento,
     escenarios,
+    rentabilidad,
+    cierres,
     rango_de_trabajo: rango,
     preguntas_para_el_tasador: preguntas,
     comparables: lista.map((c) => ({
