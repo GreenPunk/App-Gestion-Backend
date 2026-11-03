@@ -24,7 +24,9 @@ const MODELOS = {
 };
 const MODELO_POR_DEFECTO = process.env.ANALISIS_MODEL_DEFAULT === 'haiku' ? 'haiku' : 'sonnet';
 const LIMITE_POR_HORA = Number(process.env.ANALISIS_LIMITE_HORA || 20);
-const MAX_TOKENS = 2500;
+// Tope de salida. Los modelos nuevos pueden gastar parte en razonar antes de escribir; con 2500 se cortaba (stop_reason: max_tokens).
+// Solo se factura lo que se usa. Se puede cambiar con la variable ANALISIS_MAX_TOKENS en Render.
+const MAX_TOKENS = Number(process.env.ANALISIS_MAX_TOKENS || 8000);
 
 const SECCIONES = ['resumen', 'que_se_comparo', 'como_leer_los_numeros', 'que_muestra_el_mercado', 'donde_queda', 'a_favor_y_en_contra', 'confiabilidad', 'precio_de_publicacion', 'proximos_pasos'];
 
@@ -161,6 +163,10 @@ function crearModuloAnalisisTasacion({ anthropic, SB_URL, SB_KEY, sbQuery, regis
       const falla = validarSecciones(secciones);
       const uso = { input_tokens: msg.usage?.input_tokens || 0, output_tokens: msg.usage?.output_tokens || 0 };
       if (registrarConsumo) { try { registrarConsumo({ tenantId, modelo: MODELOS[clave], ...uso, origen: 'analisis-tasacion' }); } catch { /* no frena */ } }
+      if (falla && msg.stop_reason === 'max_tokens') {
+        console.warn('[analisis-tasacion] respuesta cortada por max_tokens (' + MAX_TOKENS + ') | salida:', uso.output_tokens, '| inicio:', texto.slice(0, 200));
+        return res.status(502).json({ error: 'El modelo no alcanzó a terminar el análisis. Probá de nuevo.', detalle: `respuesta cortada por el límite de ${MAX_TOKENS} tokens` });
+      }
       if (falla) {
         console.warn('[analisis-tasacion] respuesta inválida:', falla, '| stop_reason:', msg.stop_reason, '| inicio:', texto.slice(0, 200));
         return res.status(502).json({ error: 'No pude interpretar la respuesta del modelo. Probá de nuevo.', detalle: falla });
