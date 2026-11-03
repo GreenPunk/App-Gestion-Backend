@@ -152,7 +152,7 @@ function crearModuloAnalisisTasacion({ anthropic, SB_URL, SB_KEY, sbQuery, regis
       datos.mercado = entrada.mercado;
 
       const msg = await anthropic.messages.create({
-        model: MODELOS[clave], max_tokens: MAX_TOKENS, temperature: 0.3,
+        model: MODELOS[clave], max_tokens: MAX_TOKENS,
         system: INSTRUCCIONES,
         messages: [{ role: 'user', content: 'Datos de la revisión (JSON):\n' + JSON.stringify(datos) }],
       });
