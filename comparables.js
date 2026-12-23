@@ -39,7 +39,7 @@ const net = require("net");
 // Haiku 4.5 sale unas 3 veces más barato que Sonnet 4.5. Si el modelo elegido falla (por ejemplo, no admite la
 // búsqueda web), se reintenta una vez con MODELO_RESPALDO.
 const MODELO = process.env.COMPARABLES_MODEL || "claude-haiku-4-5-20251001";
-const MODELO_RESPALDO = process.env.COMPARABLES_MODEL_RESPALDO || "claude-sonnet-4-5";
+const MODELO_RESPALDO = process.env.COMPARABLES_MODEL_RESPALDO || "claude-sonnet-5-5";
 const MAX_BUSQUEDAS_WEB = Number(process.env.COMPARABLES_MAX_SEARCHES || 6);
 const MAX_POR_HORA_Y_TENANT = Number(process.env.COMPARABLES_MAX_POR_HORA || 8);
 const MAX_POR_DIA_Y_TENANT = Number(process.env.COMPARABLES_MAX_POR_DIA || 20);
@@ -55,6 +55,7 @@ function preciosDeModelo(modelo) {
   if (env_in > 0 && env_out > 0) return { entrada: env_in, salida: env_out };
   if (/haiku-4-5|haiku-4\.5/i.test(modelo)) return { entrada: 1, salida: 5 };
   if (/sonnet-4/i.test(modelo)) return { entrada: 3, salida: 15 };
+  if (/sonnet-5-5/i.test(modelo)) return { entrada: 2, salida: 10 };
   return null;
 }
 function costoEstimado(uso, modelo) {

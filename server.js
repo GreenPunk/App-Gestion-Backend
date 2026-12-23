@@ -42,6 +42,11 @@ const PORT = process.env.PORT || 4000;
 // Cliente Anthropic — usa ANTHROPIC_API_KEY del entorno (variable de entorno en Render)
 const anthropic = new Anthropic();
 
+// Modelo de los endpoints de IA. Sonnet 5.5 piensa por defecto y ese pensamiento cuenta para max_tokens;
+// con "between_tools" no piensa antes de responder (este modelo no acepta "disabled").
+const MODELO_IA = "claude-sonnet-5-5";
+const SIN_PENSAMIENTO = { type: "between_tools" };
+
 // ── Middleware ────────────────────────────────────────────────
 app.use(cors({
   origin: [
@@ -659,7 +664,8 @@ app.post("/api/chat", async (req, res) => {
 
     // Streaming con Anthropic SDK
     const stream = await anthropic.messages.stream({
-      model:      "claude-sonnet-4-5",
+      model:      MODELO_IA,
+      thinking:   SIN_PENSAMIENTO,
       max_tokens: 1000,
       system:     systemPrompt,
       messages:   mensajesApi,
@@ -871,8 +877,9 @@ app.post("/api/consumos/extraer-factura", uploadFactura.single("factura"), async
       : { type: "image", source: { type: "base64", media_type: req.file.mimetype, data: base64 } };
 
     const response = await anthropic.messages.create({
-      model: "claude-sonnet-4-5",
-      max_tokens: 1000,
+      model: MODELO_IA,
+      thinking: SIN_PENSAMIENTO,
+      max_tokens: 2000,
       messages: [
         { role: "user", content: [bloqueArchivo, { type: "text", text: prompt }] },
       ],
@@ -1010,8 +1017,9 @@ app.post("/api/consumos/extraer-items-tarjeta", uploadFactura.single("factura"),
     // traer varias decenas de ítems (más los pagos), y cada uno ocupa varias
     // líneas de JSON.
     const response = await anthropic.messages.create({
-      model: "claude-sonnet-4-5",
-      max_tokens: 4000,
+      model: MODELO_IA,
+      thinking: SIN_PENSAMIENTO,
+      max_tokens: 8000,
       messages: [
         { role: "user", content: [bloqueArchivo, { type: "text", text: prompt }] },
       ],
